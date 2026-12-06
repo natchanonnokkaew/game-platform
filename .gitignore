@@ -1,0 +1,28 @@
+# dependencies
+node_modules/
+
+# env / secrets
+.env
+.env.local
+.env.*.local
+backend/.env.local
+
+# build output
+dist/
+build/
+*.tsbuildinfo
+
+# uploaded game files / sample files
+uploads/
+backend/uploads/
+
+# logs
+*.log
+npm-debug.log*
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
