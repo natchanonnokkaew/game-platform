@@ -1,99 +1,80 @@
-// ตัวกลางเรียก API ของแอป — จัดเก็บ token ตามตัวเลือกจดจำการเข้าสู่ระบบ
-const TOKEN_KEY = "gp_token";
-const USER_KEY = "gp_user";
+// ตัวกลางเรียก API — เก็บโทเคนใน localStorage
+const TOKEN_KEY = "hs_token";
+const USER_KEY = "hs_user";
+
+export type Role = "PLAYER" | "DEVELOPER" | "ADMIN";
 
 export interface AuthUser {
   id: string;
   email: string;
   displayName: string;
-  role: "PLAYER" | "DEVELOPER" | "ADMIN";
-}
-
-export interface AuthResponse {
-  token: string;
-  user: AuthUser;
-  message?: string;
-}
-
-/** ผลลัพธ์ตอนสมัคร/ขอเปลี่ยนอีเมล — ยังไม่ได้ token ต้องยืนยันรหัสก่อน */
-export interface PendingVerification {
-  pendingVerification: true;
-  email: string;
-  expiresInMinutes: number;
-  message: string;
+  role: Role;
 }
 
 export const auth = {
   get token() {
-    return localStorage.getItem(TOKEN_KEY) ?? sessionStorage.getItem(TOKEN_KEY);
+    return localStorage.getItem(TOKEN_KEY);
   },
   get user(): AuthUser | null {
-    const value = localStorage.getItem(USER_KEY) ?? sessionStorage.getItem(USER_KEY);
-    if (!value) return null;
     try {
-      return JSON.parse(value) as AuthUser;
+      return JSON.parse(localStorage.getItem(USER_KEY) ?? "null") as AuthUser | null;
     } catch {
       return null;
     }
   },
-  set(token: string, user?: AuthUser, remember = true) {
-    const storage = remember ? localStorage : sessionStorage;
-    const otherStorage = remember ? sessionStorage : localStorage;
-    otherStorage.removeItem(TOKEN_KEY);
-    otherStorage.removeItem(USER_KEY);
-    storage.setItem(TOKEN_KEY, token);
-    if (user) storage.setItem(USER_KEY, JSON.stringify(user));
+  set(token: string, user: AuthUser) {
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(USER_KEY, JSON.stringify(user));
   },
   clear() {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
-    sessionStorage.removeItem(TOKEN_KEY);
-    sessionStorage.removeItem(USER_KEY);
   },
 };
 
-/** ข้อผิดพลาดจาก API ที่พก status และ code ของฝั่ง backend มาด้วย */
 export class ApiError extends Error {
-  status: number;
-  code?: string;
-  data: Record<string, unknown>;
-  constructor(message: string, status: number, data: Record<string, unknown> = {}) {
+  constructor(message: string, public status: number, public data: Record<string, unknown> = {}) {
     super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = typeof data.code === "string" ? data.code : undefined;
-    this.data = data;
   }
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (!(init.body instanceof FormData)) {
-    headers.set("Content-Type", "application/json");
-  }
+  if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
   if (auth.token) headers.set("Authorization", `Bearer ${auth.token}`);
 
   const res = await fetch(`/api${path}`, { ...init, headers });
-
   if (res.status === 204) return undefined as T;
-
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    const message = typeof data.error === "string" ? data.error : `เกิดข้อผิดพลาด (${res.status})`;
-    throw new ApiError(message, res.status, data);
+    // โทเคนหมดอายุ → ออกจากระบบให้อัตโนมัติ
+    if (res.status === 401 && auth.token) auth.clear();
+    throw new ApiError(typeof data.error === "string" ? data.error : `เกิดข้อผิดพลาด (${res.status})`, res.status, data);
   }
   return data as T;
 }
 
-// ---------- ชนิดข้อมูลที่ frontend/backend ใช้ร่วมกัน ----------
+/** ดาวน์โหลดไฟล์ที่ต้องใช้โทเคน (ไฟล์เกมไม่มีลิงก์สาธารณะ) */
+export async function downloadFile(path: string, fallbackName: string) {
+  const res = await fetch(`/api${path}`, { headers: auth.token ? { Authorization: `Bearer ${auth.token}` } : {} });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error ?? "ดาวน์โหลดไม่สำเร็จ");
+  }
+  const match = /filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i.exec(res.headers.get("Content-Disposition") ?? "");
+  const name = match ? decodeURIComponent(match[1] ?? match[2]) : fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
-export type Role = "PLAYER" | "DEVELOPER" | "ADMIN";
+/* ---------- ชนิดข้อมูลที่ใช้ร่วมกับ backend ---------- */
 
-export interface User {
+export interface Category {
   id: string;
-  email: string;
-  displayName: string;
-  role: Role;
+  name: string;
+  slug: string;
 }
 
 export interface Game {
@@ -101,10 +82,44 @@ export interface Game {
   title: string;
   slug: string;
   description: string;
-  priceTHB: string;
+  /** ทศนิยม 2 ตำแหน่ง เช่น "199.00" */
+  price: string;
   coverUrl: string | null;
-  status: "PENDING" | "APPROVED" | "REJECTED";
-  avgRating?: number | null;
-  reviewCount?: number;
-  developer?: { studioName: string };
+  screenshots: string[];
+  fileName: string | null;
+  fileSize: number | null;
+  publishedAt: string | null;
+  category: { name: string; slug?: string };
+  developer: { studioName: string | null };
+}
+
+export type GameStatus = "DRAFT" | "PENDING" | "APPROVED" | "REJECTED";
+
+export interface MyGame extends Omit<Game, "category" | "developer"> {
+  status: GameStatus;
+  rejectNote: string | null;
+  categoryId: string;
+  category: { id: string; name: string };
+  updatedAt: string;
+}
+
+export interface LibraryItem {
+  id: string;
+  gameId: string;
+  price: string;
+  licenseKey: string;
+  keyRevokedAt: string | null;
+  downloadCount: number;
+  order: { orderNumber: string; paidAt: string };
+  game: Pick<Game, "id" | "title" | "slug" | "coverUrl" | "fileName" | "fileSize" | "developer">;
+}
+
+export interface Order {
+  id: string;
+  orderNumber: string;
+  total: string;
+  payMethod: "CARD" | "QR";
+  paymentRef: string;
+  paidAt: string;
+  items: Array<{ price: string; licenseKey?: string; game: { title: string; slug: string } }>;
 }

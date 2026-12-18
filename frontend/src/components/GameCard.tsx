@@ -1,77 +1,24 @@
 import { Link } from "react-router-dom";
-import type { Game } from "../data/mock";
-import { useShop } from "../store/shop";
-
-/** ภาพปกจำลอง — ใช้แทนภาพจริงจนกว่าจะต่อ API ที่ส่ง coverUrl มา */
-export function CoverArt({ color, accent }: { color: string; accent: string }) {
-  return (
-    <svg
-      viewBox="0 0 200 125"
-      preserveAspectRatio="xMidYMid slice"
-      aria-hidden="true"
-      style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
-    >
-      <rect width="200" height="125" fill={color} />
-      <circle cx="160" cy="28" r="58" fill={accent} opacity="0.6" />
-      <circle cx="30" cy="125" r="48" fill={accent} opacity="0.25" />
-      <path d="M0 105 L60 80 L110 98 L160 72 L200 90 L200 125 L0 125Z" fill="#000000" opacity="0.25" />
-    </svg>
-  );
-}
+import type { Game } from "../lib/api";
+import { baht } from "../lib/format";
+import { useSession } from "../lib/session";
+import { Cover } from "./ui";
 
 export default function GameCard({ game }: { game: Game }) {
-  const shop = useShop();
-  const inCart = shop.has(game.id);
-
+  const { ownedIds, cartIds } = useSession();
+  const owned = ownedIds.includes(game.id);
   return (
-    <article className="game-card">
-      <Link
-        to={`/games/${game.slug}`}
-        className="game-card__art"
-        style={{ background: game.color }}
-        aria-label={`ดูรายละเอียด ${game.title}`}
-      >
-        {game.coverUrl ? (
-          <img
-            src={game.coverUrl}
-            alt=""
-            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover" }}
-          />
-        ) : (
-          <CoverArt color={game.color} accent={game.accent} />
-        )}
-        <span className="game-card__title-art">{game.title}</span>
-      </Link>
-
+    <Link to={`/games/${game.slug}`} className="card game-card">
+      <Cover url={game.coverUrl} title={game.title} />
       <div className="game-card__body">
-        <div className="row row--between" style={{ fontSize: 14, color: "var(--text-muted)", gap: 8 }}>
-          <span>{game.genre}</span>
-          <span>
-            <span className="star">★</span> {game.rating.toFixed(1)}
-          </span>
-        </div>
-
-        <span style={{ fontSize: 13, color: "var(--text-muted)" }}>{game.dev}</span>
-
+        <span className="game-card__cat">{game.category.name}</span>
+        <strong className="game-card__title">{game.title}</strong>
+        <span className="game-card__dev">{game.developer.studioName}</span>
         <div className="game-card__foot">
-          <span className="price">฿{game.price}</span>
-          <span className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-            {shop.owns(game.id) ? (
-              <Link to="/library" className="btn btn--secondary btn--sm">
-                ในคลังแล้ว
-              </Link>
-            ) : (
-              <button
-                type="button"
-                className={inCart ? "btn btn--secondary btn--sm" : "btn btn--primary btn--sm"}
-                onClick={() => shop.toggle(game.id)}
-              >
-                {inCart ? "ในตะกร้าแล้ว" : "ใส่ตะกร้า"}
-              </button>
-            )}
-          </span>
+          <span className="price">{baht(game.price)}</span>
+          {owned ? <span className="tag tag--ok">มีในคลังแล้ว</span> : cartIds.includes(game.id) ? <span className="tag">อยู่ในตะกร้า</span> : null}
         </div>
       </div>
-    </article>
+    </Link>
   );
 }

@@ -55,7 +55,7 @@ Write-Host @"
 
 1. แก้ไฟล์  backend\.env  ใส่รหัสผ่าน PostgreSQL และ JWT_SECRET
 2. สร้างฐานข้อมูล:   psql -U postgres -c "CREATE DATABASE gameplatform;"
-3. สร้างตาราง:       cd backend; npx prisma migrate dev --name init; npm run seed
+3. สร้างตาราง:       cd backend; npx prisma migrate deploy; npm run seed
 4. รัน backend:      cd backend;  npm run dev     -> http://localhost:4000
 5. รัน frontend:     cd frontend; npm run dev     -> http://localhost:5173
 

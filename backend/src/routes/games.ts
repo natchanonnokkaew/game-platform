@@ -1,239 +1,229 @@
+import fs from "node:fs";
+import path from "node:path";
 import { Router } from "express";
+import { z } from "zod";
+import { Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { optionalAuth, requireAuth, requireRole } from "../middleware/auth";
-import { gameMediaUpload, publicUrl } from "../lib/upload";
+import { gameUpload, privateDir, publicDir, publicUrl } from "../lib/upload";
 
 export const gamesRouter = Router();
 
-/** GET /api/games — ค้นหา/กรองเกม (guest ดูได้) */
-gamesRouter.get("/", optionalAuth, async (req, res) => {
-  const { q, category, minPrice, maxPrice, sort } = req.query as Record<string, string>;
+/** ข้อมูลเกมที่หน้าร้านใช้ */
+const storeSelect = {
+  id: true,
+  title: true,
+  slug: true,
+  description: true,
+  price: true,
+  coverUrl: true,
+  screenshots: true,
+  fileName: true,
+  fileSize: true,
+  publishedAt: true,
+  category: { select: { name: true, slug: true } },
+  developer: { select: { studioName: true } },
+} satisfies Prisma.GameSelect;
 
+/** GET /api/games/categories — หมวดหมู่ทั้งหมด */
+gamesRouter.get("/categories", async (_req, res) => {
+  res.json(await prisma.category.findMany({ orderBy: { name: "asc" } }));
+});
+
+/** GET /api/games?q=&category=&sort= — ค้นหาเกมที่วางขาย (ผู้เยี่ยมชมดูได้) */
+gamesRouter.get("/", async (req, res) => {
+  const { q, category, sort } = req.query as Record<string, string | undefined>;
   const games = await prisma.game.findMany({
     where: {
       status: "APPROVED",
-      // ผู้พัฒนาที่ถูกระงับ เกมจะถูกซ่อนจากหน้าร้าน
-      developer: { user: { suspendedAt: null } },
-      ...(q ? { title: { contains: q, mode: "insensitive" } } : {}),
-      ...(category ? { categories: { some: { slug: category } } } : {}),
-      ...(minPrice || maxPrice
-        ? {
-            priceTHB: {
-              ...(minPrice ? { gte: Number(minPrice) } : {}),
-              ...(maxPrice ? { lte: Number(maxPrice) } : {}),
-            },
-          }
-        : {}),
+      developer: { suspendedAt: null },
+      ...(q ? { title: { contains: q.trim(), mode: "insensitive" } } : {}),
+      ...(category ? { category: { slug: category } } : {}),
     },
-    include: {
-      categories: { select: { name: true, slug: true } },
-      developer: { select: { studioName: true } },
-      reviews: { select: { rating: true } },
-      screenshots: { orderBy: { order: "asc" }, select: { url: true } },
-    },
+    select: storeSelect,
     orderBy:
-      sort === "price_asc"
-        ? { priceTHB: "asc" }
-        : sort === "price_desc"
-          ? { priceTHB: "desc" }
-          : { publishedAt: "desc" },
+      sort === "price_asc" ? { price: "asc" } : sort === "price_desc" ? { price: "desc" } : { publishedAt: "desc" },
   });
-
-  res.json(
-    games.map(({ reviews, ...game }) => ({
-      ...game,
-      reviewCount: reviews.length,
-      avgRating: reviews.length
-        ? Number((reviews.reduce((s, r) => s + r.rating, 0) / reviews.length).toFixed(2))
-        : null,
-    }))
-  );
+  res.json(games);
 });
 
-/** GET /api/games/:slug — รายละเอียดเกม */
-gamesRouter.get("/:slug", optionalAuth, async (req, res) => {
-  const game = await prisma.game.findUnique({
-    where: { slug: req.params.slug },
-    include: {
-      categories: true,
-      screenshots: { orderBy: { order: "asc" } },
-      developer: { select: { id: true, studioName: true, description: true } },
-      reviews: {
-        include: {
-          user: { select: { id: true, displayName: true, avatarUrl: true } },
-          replies: { include: { author: { select: { displayName: true, role: true } } } },
-        },
-        orderBy: { createdAt: "desc" },
-      },
-    },
-  });
+/* ---------------- ผู้พัฒนา ---------------- */
 
-  if (!game || (game.status !== "APPROVED" && req.auth?.role !== "ADMIN")) {
-    return res.status(404).json({ error: "ไม่พบเกมนี้" });
+const priceSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{1,5}(\.\d{1,2})?$/, "ราคาต้องเป็นตัวเลข ทศนิยมไม่เกิน 2 ตำแหน่ง เช่น 199.00")
+  .refine((v) => Number(v) <= 99999.99, "ราคาสูงสุด 99,999.99 บาท");
+
+const gameSchema = z.object({
+  title: z.string().trim().min(2, "ชื่อเกมต้องยาวอย่างน้อย 2 ตัวอักษร").max(100),
+  description: z.string().trim().min(10, "คำอธิบายต้องยาวอย่างน้อย 10 ตัวอักษร").max(5000),
+  price: priceSchema,
+  categoryId: z.string().min(1, "กรุณาเลือกหมวดหมู่"),
+});
+
+type Files = Record<string, Express.Multer.File[] | undefined>;
+
+/** ลบไฟล์ที่เพิ่งอัปโหลดทิ้ง เมื่อบันทึกไม่สำเร็จ */
+function discard(files: Files) {
+  for (const file of Object.values(files).flat()) {
+    if (file) fs.rm(file.path, () => undefined);
   }
-  res.json(game);
-});
+}
 
-/** ไฟล์ที่ multer แยกไว้ตามชื่อฟิลด์ */
-type UploadedFiles = Record<string, Express.Multer.File[] | undefined>;
+/** ลบไฟล์เก่าที่ถูกแทนที่ */
+function removeStored(urlOrKey: string | null | undefined, dir: string) {
+  if (!urlOrKey) return;
+  fs.rm(path.join(dir, path.basename(urlOrKey)), () => undefined);
+}
+
+/** ผู้พัฒนาต้องได้รับอนุมัติก่อน จึงจะเพิ่ม/แก้ไขเกมได้ */
+async function approvedDeveloper(userId: string) {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { devStatus: true } });
+  return user?.devStatus === "APPROVED";
+}
 
 const slugify = (title: string) =>
   title.trim().toLowerCase().replace(/[^\w\u0E00-\u0E7F]+/g, "-").replace(/^-+|-+$/g, "") || "game";
 
+/** GET /api/games/mine — เกมทุกสถานะของผู้พัฒนาที่เข้าสู่ระบบ */
+gamesRouter.get("/mine", requireAuth, requireRole("DEVELOPER"), async (req, res) => {
+  res.json(
+    await prisma.game.findMany({
+      where: { developerId: req.auth!.userId },
+      include: { category: { select: { id: true, name: true } } },
+      orderBy: { createdAt: "desc" },
+    })
+  );
+});
+
 /**
- * หา id ของหมวดหมู่ตามชื่อ (สร้างใหม่ถ้ายังไม่มี) — เลือกได้หลายหมวดต่อหนึ่งเกม
- * multer/urlencoded ส่งมาเป็น string เดียวเมื่อเลือกหมวดเดียว จึงต้องรองรับทั้งสองแบบ
+ * POST /api/games — เพิ่มเกม (multipart/form-data)
+ * ฟิลด์ submit=true = ส่งให้ผู้ดูแลตรวจทันที, ไม่ส่ง = บันทึกเป็นฉบับร่าง
  */
-async function categoryIds(input: unknown) {
-  const names = (Array.isArray(input) ? input : [input])
-    .map((name) => String(name ?? "").trim())
-    .filter(Boolean);
-
-  const ids: string[] = [];
-  for (const name of [...new Set(names)]) {
-    const category = await prisma.category.upsert({
-      where: { name },
-      create: { name, slug: slugify(name) },
-      update: {},
-    });
-    ids.push(category.id);
-  }
-  return ids;
-}
-
-/** POST /api/games — ผู้พัฒนาอัปโหลดเกม (ไฟล์เกมไม่เกิน 200 MB) */
-gamesRouter.post("/", requireAuth, requireRole("DEVELOPER"), gameMediaUpload, async (req, res) => {
-  const profile = await prisma.developerProfile.findUnique({ where: { userId: req.auth!.userId } });
-  if (!profile) return res.status(404).json({ error: "ไม่พบโปรไฟล์ผู้พัฒนา" });
-  if (profile.status !== "APPROVED") {
+gamesRouter.post("/", requireAuth, requireRole("DEVELOPER"), gameUpload, async (req, res) => {
+  const files = (req.files ?? {}) as Files;
+  if (!(await approvedDeveloper(req.auth!.userId))) {
+    discard(files);
     return res.status(403).json({ error: "บัญชีผู้พัฒนายังรอการอนุมัติจากผู้ดูแลระบบ" });
   }
-
-  const { title, description, priceTHB, genres, minSpec, recSpec, videoLink } = req.body;
-  if (!title || !description || priceTHB === undefined) {
-    return res.status(400).json({ error: "กรอกชื่อเกม คำอธิบาย และราคาให้ครบ" });
+  const parsed = gameSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    discard(files);
+    return res.status(400).json({ error: parsed.error.issues[0].message });
+  }
+  const submit = req.body.submit === "true";
+  const gameFile = files.gameFile?.[0];
+  if (submit && (!gameFile || !files.cover?.[0])) {
+    discard(files);
+    return res.status(400).json({ error: "ต้องแนบไฟล์เกมและรูปปกก่อนส่งตรวจ" });
+  }
+  if (submit && req.body.confirmRights !== "true") {
+    discard(files);
+    return res.status(400).json({ error: "กรุณายืนยันว่าคุณเป็นเจ้าของลิขสิทธิ์เกมนี้" });
   }
 
-  const files = (req.files ?? {}) as UploadedFiles;
-  const catIds = await categoryIds(genres);
-  // slug ต้องไม่ซ้ำ — ต่อท้ายด้วยเลขเวลาเพื่อความปลอดภัย
-  const slug = `${slugify(title)}-${Date.now().toString(36).slice(-4)}`;
-
+  const { title, description, price, categoryId } = parsed.data;
   const game = await prisma.game.create({
     data: {
-      title: String(title).trim(),
-      slug,
-      description: String(description).trim(),
-      priceTHB,
-      minSpec,
-      recSpec,
-      developerId: profile.id,
-      status: "PENDING", // รอ admin ตรวจสอบก่อนวางจำหน่าย
-      coverUrl: files.cover?.[0] ? publicUrl(files.cover[0].filename) : undefined,
-      videoUrl: files.video?.[0] ? publicUrl(files.video[0].filename) : (videoLink || undefined),
-      fileKey: files.gameFile?.[0]?.filename,
-      fileName: files.gameFile?.[0]?.originalname,
-      fileSize: files.gameFile?.[0]?.size,
-      categories: catIds.length ? { connect: catIds.map((id) => ({ id })) } : undefined,
-      screenshots: files.screenshots?.length
-        ? { create: files.screenshots.map((file, order) => ({ url: publicUrl(file.filename), order })) }
-        : undefined,
+      developerId: req.auth!.userId,
+      categoryId,
+      title,
+      slug: `${slugify(title)}-${Date.now().toString(36).slice(-5)}`,
+      description,
+      price: new Prisma.Decimal(price),
+      coverUrl: files.cover?.[0] ? publicUrl(files.cover[0].filename) : null,
+      screenshots: (files.screenshots ?? []).map((f) => publicUrl(f.filename)),
+      fileKey: gameFile?.filename ?? null,
+      fileName: gameFile?.originalname ?? null,
+      fileSize: gameFile?.size ?? null,
+      status: submit ? "PENDING" : "DRAFT",
     },
-    include: { categories: true, screenshots: true },
   });
-
   res.status(201).json(game);
 });
 
-/** PATCH /api/games/:id — ผู้พัฒนาแก้ไขเกมของตัวเอง (แก้เกมที่ถูกปฏิเสธ = ส่งตรวจใหม่) */
-gamesRouter.patch("/:id", requireAuth, requireRole("DEVELOPER", "ADMIN"), gameMediaUpload, async (req, res) => {
-  const game = await prisma.game.findUnique({ where: { id: req.params.id }, include: { developer: true } });
-  if (!game) return res.status(404).json({ error: "ไม่พบเกมนี้" });
-
-  if (req.auth!.role !== "ADMIN" && game.developer.userId !== req.auth!.userId) {
-    return res.status(403).json({ error: "แก้ไขได้เฉพาะเกมของตัวเอง" });
+/** PATCH /api/games/:id — แก้ไขเกมของตัวเอง (เกมที่อนุมัติแล้วแก้ไม่ได้) */
+gamesRouter.patch("/:id", requireAuth, requireRole("DEVELOPER"), gameUpload, async (req, res) => {
+  const files = (req.files ?? {}) as Files;
+  const game = await prisma.game.findUnique({ where: { id: req.params.id } });
+  if (!game || game.developerId !== req.auth!.userId) {
+    discard(files);
+    return res.status(404).json({ error: "ไม่พบเกมนี้ในบัญชีของคุณ" });
+  }
+  if (game.status === "APPROVED") {
+    discard(files);
+    return res.status(400).json({ error: "เกมที่วางขายแล้วแก้ไขไม่ได้ กรุณาติดต่อผู้ดูแลระบบ" });
+  }
+  const parsed = gameSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    discard(files);
+    return res.status(400).json({ error: parsed.error.issues[0].message });
   }
 
-  const { title, description, priceTHB, genres, minSpec, recSpec, videoLink, removeVideo } = req.body;
-  const files = (req.files ?? {}) as UploadedFiles;
-  const catIds = genres === undefined ? [] : await categoryIds(genres);
-
-  // ภาพหน้าจอ: ส่งชุดใหม่มาเมื่อไหร่ ให้แทนที่ของเดิมทั้งหมด
-  if (files.screenshots?.length) {
-    await prisma.gameScreenshot.deleteMany({ where: { gameId: game.id } });
+  const submit = req.body.submit === "true";
+  const cover = files.cover?.[0];
+  const gameFile = files.gameFile?.[0];
+  const hasFile = Boolean(gameFile || game.fileKey);
+  const hasCover = Boolean(cover || game.coverUrl);
+  if (submit && (!hasFile || !hasCover)) {
+    discard(files);
+    return res.status(400).json({ error: "ต้องแนบไฟล์เกมและรูปปกก่อนส่งตรวจ" });
+  }
+  if (submit && req.body.confirmRights !== "true") {
+    discard(files);
+    return res.status(400).json({ error: "กรุณายืนยันว่าคุณเป็นเจ้าของลิขสิทธิ์เกมนี้" });
   }
 
+  const { title, description, price, categoryId } = parsed.data;
   const updated = await prisma.game.update({
     where: { id: game.id },
     data: {
-      ...(title ? { title: String(title).trim() } : {}),
-      ...(description ? { description: String(description).trim() } : {}),
-      ...(priceTHB !== undefined ? { priceTHB } : {}),
-      ...(minSpec !== undefined ? { minSpec } : {}),
-      ...(recSpec !== undefined ? { recSpec } : {}),
-      ...(files.cover?.[0] ? { coverUrl: publicUrl(files.cover[0].filename) } : {}),
-      ...(files.video?.[0]
-        ? { videoUrl: publicUrl(files.video[0].filename) }
-        : removeVideo === "true"
-          ? { videoUrl: null }
-          : videoLink
-            ? { videoUrl: String(videoLink) }
-            : {}),
-      ...(files.gameFile?.[0]
-        ? {
-            fileKey: files.gameFile[0].filename,
-            fileName: files.gameFile[0].originalname,
-            fileSize: files.gameFile[0].size,
-          }
-        : {}),
-      ...(catIds.length ? { categories: { set: catIds.map((id) => ({ id })) } } : {}),
-      ...(files.screenshots?.length
-        ? { screenshots: { create: files.screenshots.map((file, order) => ({ url: publicUrl(file.filename), order })) } }
-        : {}),
-      // แก้เกมที่ถูกปฏิเสธ = ส่งกลับเข้าคิวตรวจอีกครั้ง
-      ...(game.status === "REJECTED" ? { status: "PENDING" as const, rejectNote: null } : {}),
+      title,
+      description,
+      categoryId,
+      price: new Prisma.Decimal(price),
+      ...(cover ? { coverUrl: publicUrl(cover.filename) } : {}),
+      ...(files.screenshots?.length ? { screenshots: files.screenshots.map((f) => publicUrl(f.filename)) } : {}),
+      ...(gameFile ? { fileKey: gameFile.filename, fileName: gameFile.originalname, fileSize: gameFile.size } : {}),
+      status: submit ? "PENDING" : "DRAFT",
+      rejectNote: submit ? null : game.rejectNote,
     },
-    include: { categories: true, screenshots: true },
   });
 
+  if (cover) removeStored(game.coverUrl, publicDir);
+  if (files.screenshots?.length) game.screenshots.forEach((url) => removeStored(url, publicDir));
+  if (gameFile) removeStored(game.fileKey, privateDir);
   res.json(updated);
 });
 
-/** DELETE /api/games/:id — ผู้พัฒนาลบเกมของตัวเอง (หรือผู้ดูแลระบบลบได้) */
-gamesRouter.delete("/:id", requireAuth, requireRole("DEVELOPER", "ADMIN"), async (req, res) => {
-  const game = await prisma.game.findUnique({ where: { id: req.params.id }, include: { developer: true } });
-  if (!game) return res.status(404).json({ error: "ไม่พบเกมนี้" });
-  if (req.auth!.role !== "ADMIN" && game.developer.userId !== req.auth!.userId) {
-    return res.status(403).json({ error: "ลบได้เฉพาะเกมของตัวเอง" });
-  }
+/** DELETE /api/games/:id — ลบเกมของตัวเองที่ยังไม่มีคนซื้อ */
+gamesRouter.delete("/:id", requireAuth, requireRole("DEVELOPER"), async (req, res) => {
+  const game = await prisma.game.findUnique({
+    where: { id: req.params.id },
+    include: { _count: { select: { orderItems: true } } },
+  });
+  if (!game || game.developerId !== req.auth!.userId) return res.status(404).json({ error: "ไม่พบเกมนี้ในบัญชีของคุณ" });
+  if (game._count.orderItems > 0) return res.status(400).json({ error: "เกมนี้มีผู้ซื้อแล้ว จึงลบไม่ได้" });
 
   await prisma.game.delete({ where: { id: game.id } });
+  removeStored(game.coverUrl, publicDir);
+  game.screenshots.forEach((url) => removeStored(url, publicDir));
+  removeStored(game.fileKey, privateDir);
   res.status(204).end();
 });
 
-/** GET /api/games/mine/list — เกมของผู้พัฒนาคนนี้ + สถานะอนุมัติ + ยอดขาย */
-gamesRouter.get("/mine/list", requireAuth, requireRole("DEVELOPER"), async (req, res) => {
-  const profile = await prisma.developerProfile.findUnique({
-    where: { userId: req.auth!.userId },
+/** GET /api/games/:slug — รายละเอียดเกม (ผู้เยี่ยมชมดูได้เฉพาะเกมที่วางขาย) */
+gamesRouter.get("/:slug", optionalAuth, async (req, res) => {
+  const game = await prisma.game.findUnique({
+    where: { slug: req.params.slug },
+    select: { ...storeSelect, status: true, developerId: true, developer: { select: { studioName: true, suspendedAt: true } } },
   });
-  if (!profile) return res.status(404).json({ error: "ไม่พบโปรไฟล์ผู้พัฒนา" });
-
-  const games = await prisma.game.findMany({
-    where: { developerId: profile.id },
-    include: {
-      orderItems: { where: { order: { status: "PAID" } }, select: { priceTHB: true } },
-      categories: { select: { name: true, slug: true } },
-      screenshots: { orderBy: { order: "asc" }, select: { url: true } },
-      developer: { select: { studioName: true } },
-    },
-    orderBy: { createdAt: "desc" },
-  });
-
-  res.json(
-    games.map(({ orderItems, ...game }) => ({
-      ...game,
-      unitsSold: orderItems.length,
-      revenueTHB: orderItems.reduce((sum, item) => sum + Number(item.priceTHB), 0),
-    }))
-  );
+  const isOwner = game && req.auth?.userId === game.developerId;
+  const visible = game && game.status === "APPROVED" && !game.developer.suspendedAt;
+  if (!game || (!visible && !isOwner && req.auth?.role !== "ADMIN")) {
+    return res.status(404).json({ error: "ไม่พบเกมนี้" });
+  }
+  const { developerId: _d, developer, ...rest } = game;
+  res.json({ ...rest, developer: { studioName: developer.studioName } });
 });
